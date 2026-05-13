@@ -77,8 +77,11 @@ This schema includes:
   "status": "open",
   "priority": "high",
   "assignedTo": "USR-001",
-  "createdAt": 1747170000000,
-  "updatedAt": 1747170000000,
+  "claimExpiresAt": null,
+  "retryCount": 0,
+  "claimTimeoutMinutes": 30,
+  "createdAt": "2026-05-13T15:25:43.511Z",
+  "updatedAt": "2026-05-13T15:25:43.511Z",
   "closedAt": null
 }
 ```
@@ -92,7 +95,10 @@ This schema includes:
 | description | string | Detailed description |
 | status | string | open/in_progress/review/closed |
 | priority | string | low/medium/high/critical |
-| assignedTo | string/null | Assigned user ID |
+| assignedTo | string/null | Assigned user/agent ID |
+| claimExpiresAt | string/null | Claim expiration ISO timestamp |
+| retryCount | number | How many times this issue has been claimed and expired |
+| claimTimeoutMinutes | number | How long a claim is valid before expiring |
 | createdAt | number | Creation timestamp |
 | updatedAt | number | Last updated timestamp |
 | closedAt | number/null | Close timestamp |
