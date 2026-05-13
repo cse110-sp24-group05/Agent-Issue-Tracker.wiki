@@ -1,4 +1,4 @@
-# Schema
+# JSON Schema
 
 Defines the JSON data structure used by the AIT issue tracking system.
 
