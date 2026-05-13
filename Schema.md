@@ -18,7 +18,13 @@ This schema includes:
   "issues": []
 }
 ```
+## Fields
 
+| Field | Type | Description |
+|---|---|---|
+| users | array | An array of Users |
+| agents | array | An array of Agents |
+| issues | array | An array of Issues |
 ---
 
 # Users
