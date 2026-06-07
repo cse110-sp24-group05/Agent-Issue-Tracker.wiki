@@ -11,8 +11,6 @@ AIT is an issue tracker designed for both humans and AI agents as first-class us
 - [[Architecture]] — how AIT fits together with the editor and the repo
 - [[Workflow]] — how an issue moves through the system
 - [[Setup]] — how to run AIT locally
-- [[Contributing]] — how to make a PR
-- [[Team Roster]] — who's on which team
 - [[Glossary]] — key AIT terminology
 - [[Backlog]] — MVP and stretch features
 
