@@ -6,12 +6,14 @@ AIT is an issue tracker designed for both humans and AI agents as first-class us
 
 ## Quick Links
 
-- [[Schema]] — the shape of an issue
-- [[API Contract]] — the endpoints agents use
-- [[Workflow]] — how an issue moves through the system
-- [[Setup]] — how to run AIT locally
-- [[Glossary]] — key AIT terminology
-- [[Backlog]] — MVP and stretch features
+- [Schema](Schema) — the shape of an issue
+- [API Contract](API-Contract) — the endpoints agents use
+- [Architecture](Architecture) — system design and major technical decisions
+- [Workflow](Workflow) — how an issue moves through the system
+- [Setup](Setup) — how to run AIT locally
+- [Glossary](Glossary) — key AIT terminology
+- [Backlog](Backlog) — MVP and stretch features
+- [Future Plans](Future-Plans) — planned features and next steps 
 
 ## Project Context
 
