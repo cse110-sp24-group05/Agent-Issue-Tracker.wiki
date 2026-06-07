@@ -8,7 +8,6 @@ AIT is an issue tracker designed for both humans and AI agents as first-class us
 
 - [[Schema]] — the shape of an issue
 - [[API Contract]] — the endpoints agents use
-- [[Architecture]] — how AIT fits together with the editor and the repo
 - [[Workflow]] — how an issue moves through the system
 - [[Setup]] — how to run AIT locally
 - [[Glossary]] — key AIT terminology
