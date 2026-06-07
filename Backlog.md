@@ -22,7 +22,8 @@ Agreed upon by full team — Sprint 2 Week 6.
 | S1 | LLM issue creation, paste rough text to structured issue | Not shipped |
 | S2 | GitHub Issues sync | Not shipped |
 | S3 | Slack activity feed | Not shipped |
-| S4 | Personal dev dashboard | Not shipped |
+| S4 | Multi-agent support, run multiple agents concurrently | Not shipped |
+| S5 | Multi-user team workspaces, shared issues across users | Not shipped |
 
 ## Out of Scope
 
