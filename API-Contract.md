@@ -1,492 +1,229 @@
-# API Contract
+# AIT — System Architecture
 
-All endpoints are served by a Cloudflare Worker (`src/js/worker.js`) backed by Cloudflare D1 (`issues_db`). The frontend (Team 2) and the agent runner (Team 3) both call these same endpoints.
+## Overview
 
-All requests and responses use JSON (`Content-Type: application/json`). Timestamps are ISO 8601 (`2026-05-14T09:00:00Z`).
+Agent Issue Tracker (AIT) is an issue tracker built for AI-native software teams.
+Human developers create and review issues through a web interface; AI coding
+agents pick up, work, and report on those issues through a JSON API. Both work
+on the same shared data, so humans and agents always see one consistent view of
+the work.
 
----
-
-## Database Schema Reference
-
-Field names in API responses match the schema columns exactly. Schema is defined in `migrations/0001_schema.sql` and modified by later migrations.
-
-**issues**
-
-| Column | Type | Notes |
-|---|---|---|
-| id | TEXT PRIMARY KEY | Server-assigned UUID. Any client-supplied id is ignored. |
-| display_no | INTEGER | Server-assigned per-user sequential number (1, 2, 3…). Stable, never reused. Used for cosmetic labels like `issue-001`. |
-| title | TEXT NOT NULL | Issue title |
-| issue_description | TEXT | Issue details |
-| issue_status | TEXT NOT NULL | `open` · `in_progress` · `review` · `blocked` · `closed` |
-| issue_priority | TEXT NOT NULL | `low` · `medium` · `high` · `critical` |
-| assigned_to_user | INTEGER (0/1) | Boolean. `1` if assigned to the creating user. |
-| assigned_to_agent | INTEGER (0/1) | Boolean. `1` if assigned to an agent. Mutex with `assigned_to_user`. |
-| created_by_user | TEXT | FK → users.id. Who created this issue. |
-| claim_expires_at | INTEGER | Unix timestamp when current claim expires. Expired claims self-heal on next `/ready` call. |
-| retry_count | INTEGER NOT NULL | Default `0` |
-| claim_timeout_minutes | INTEGER NOT NULL | Default `30` |
-| agent_response | TEXT | Claude's raw response, or block reason. Null until processed. |
-| result_text | TEXT | Agent's work summary posted with the result. Null until result is posted. |
-| created_at | TEXT NOT NULL | ISO 8601 |
-| updated_at | TEXT NOT NULL | ISO 8601 |
-| closed_at | TEXT | ISO 8601, null until closed |
-
-**Solo-dev assignment model:** `assigned_to_user` and `assigned_to_agent` are mutually-exclusive booleans, not foreign keys. The issue tracks *whether* it is currently assigned to a user or an agent, not *which* one. The specific user identity is implicit from `created_by_user`.
-
-**users**
-
-| Column | Type | Notes |
-|---|---|---|
-| id | TEXT PRIMARY KEY | Server-assigned, format `user-XXXXX` |
-| username | TEXT NOT NULL | Display name |
-| email | TEXT NOT NULL UNIQUE | User email |
-
-**agents**
-
-| Column | Type | Notes |
-|---|---|---|
-| id | TEXT PRIMARY KEY | Unique agent ID |
-| agent_name | TEXT NOT NULL | Agent display name |
-| agent_status | TEXT NOT NULL | `idle` · `running` · `offline` |
-
-**issue_status_history**
-
-Populated automatically by triggers on every status change.
-
-| Column | Type | Notes |
-|---|---|---|
-| id | TEXT PRIMARY KEY | UUID |
-| issue_id | TEXT NOT NULL | FK → issues.id |
-| issue_status | TEXT NOT NULL | The status the issue moved to |
-| changed_at | TEXT NOT NULL | ISO 8601 timestamp |
-| changed_by_user | INTEGER (0/1) | Boolean |
-| changed_by_agent | INTEGER (0/1) | Boolean |
-
----
-
-## Request Headers
-
-| Header | Used by | Purpose |
-|---|---|---|
-| `X-User-ID` | `GET /api/issues/ready` | Scopes ready-issue lookup to this user. Falls back to global pool if absent. |
-| `Content-Type: application/json` | All POST/PUT | Required for any JSON body |
-
----
-
-## Endpoint Summary
-
-| Method | Path | Purpose |
-|---|---|---|
-| POST | /api/login | Login or auto-register a user |
-| PUT | /api/users/:id | Change a user's display name |
-| GET | /api/issues?user_id=:id | List issues for one user |
-| GET | /api/issues/ready | Get next ready issue for the calling user |
-| GET | /api/issues/:id | Get a single issue |
-| GET | /api/issues/:id/history | Status change history for an issue |
-| POST | /api/issues | Create a new issue (server assigns id) |
-| PUT | /api/issues/:id | Update fields on an existing issue |
-| DELETE | /api/issues/:id | Delete an issue |
-| PUT | /api/issues/:id/claim | Agent claims an issue |
-| PUT | /api/issues/:id/result | Agent posts work result |
-| PUT | /api/issues/:id/block | Block an issue (failure path) |
-| PUT | /api/issues/:id/close | Close a reviewed issue |
-
----
-
-## 1. POST /api/login
-
-Login or auto-register by name and email.
-
-- Name doesn't exist → creates a new user with id `user-XXXXX`
-- Name exists, email matches → returns existing profile
-- Name exists, email doesn't match → 401
-
-### Request
-
-```json
-{ "name": "Hello", "email": "Hello@example.com" }
-```
-
-### Response — 200 OK / 201 Created
-
-```json
-{ "success": true, "profile": { "id": "user-01234", "name": "Hello", "email": "Hello@example.com" } }
-```
-
-### Response — 400 / 401
-
-```json
-{ "success": false, "error": "Missing required fields: name and email" }
-{ "success": false, "error": "Email does not match the name provided" }
-```
-
----
-
-## 1b. PUT /api/users/:id
-
-Change a user's display name (username), identified by their id. The `id` and `email` are immutable here. Returns the updated profile in the same shape as `/api/login` so the frontend can refresh its stored profile directly.
-
-In the frontend, the `updateName` helper in `data.js` wraps this endpoint to rename the current user.
-
-### Request
-
-```json
-{ "name": "Steven Chen" }
-```
-
-| Field | Type | Required | Notes |
-|---|---|---|---|
-| name | string | yes | New display name; trimmed, cannot be empty |
-
-### Response — 200 OK
-
-```json
-{
-  "success": true,
-  "message": "Username updated successfully",
-  "profile": { "id": "user-73660", "name": "Steven Chen", "email": "steven@example.com" }
-}
-```
-
-### Response — 400 Bad Request
-
-```json
-{ "success": false, "error": "Missing required field: name" }
-{ "success": false, "error": "name cannot be empty" }
-```
-
-### Response — 404 Not Found
-
-```json
-{ "success": false, "error": "User not found" }
-```
-
----
-
-## 2. GET /api/issues
-
-Returns all issues for one user as a plain array. `user_id` query parameter is required.
-
-### Response — 200 OK
-
-```json
-[
-  {
-    "id": "f7c2e4b8-1234-5678-9abc-def012345678",
-    "display_no": 1,
-    "title": "Refactor auth module",
-    "issue_description": "Split auth.js into login and session modules.",
-    "issue_status": "open",
-    "issue_priority": "high",
-    "assigned_to_user": 1,
-    "assigned_to_agent": 0,
-    "created_by_user": "user-04821",
-    "claim_expires_at": null,
-    "retry_count": 0,
-    "claim_timeout_minutes": 30,
-    "agent_response": null,
-    "result_text": null,
-    "created_at": "2026-05-14T09:00:00Z",
-    "updated_at": "2026-05-14T09:00:00Z",
-    "closed_at": null
-  }
-]
-```
-
-### Response — 400 / 404
-
-```json
-{ "success": false, "error": "Missing user_id query parameter" }
-{ "success": false, "error": "User not found" }
-```
-
----
-
-## 3. GET /api/issues/ready
-
-Returns the next highest-priority open unclaimed issue for the calling user. Before responding, the server resets this user's expired claims back to `open`, so stuck `in_progress` issues self-heal.
-
-Used by the agent runner (`npm run ait`) to fetch its next task.
-
-### Request
-
-Header: `X-User-ID: user-04821`
-
-### Response — 200 OK
-
-```json
-{ "success": true, "issue": { "id": "f7c2e4b8-...", "display_no": 1, "...": "all fields" } }
-```
-
-### Response — 404 Not Found
-
-```json
-{ "success": false, "error": "No open issues available" }
-```
-
----
-
-## 4. GET /api/issues/:id
-
-Single issue by UUID.
-
-### Response — 200 OK
-
-```json
-{ "success": true, "issue": { "id": "f7c2e4b8-...", "...": "all fields" } }
-```
-
-### Response — 404 Not Found
-
-```json
-{ "success": false, "error": "Issue not found" }
-```
-
----
-
-## 5. GET /api/issues/:id/history
-
-Full status change history for one issue, newest first.
-
-### Response — 200 OK
-
-```json
-{
-  "success": true,
-  "issue_id": "f7c2e4b8-...",
-  "history": [
-    {
-      "id": "bccaea938ce7a24931a3e12760d5a8...",
-      "issue_id": "f7c2e4b8-...",
-      "issue_status": "review",
-      "changed_at": "2026-05-28T21:34:53Z",
-      "changed_by_user": 0,
-      "changed_by_agent": 1
-    }
-  ]
-}
-```
-
----
-
-## 6. POST /api/issues
-
-Create a new issue. Server assigns `id` (UUID) and `display_no` (per-user sequential). Any client-supplied `id` is ignored.
-
-### Request
-
-```json
-{
-  "title": "Write unit tests for data module",
-  "issue_description": "Cover createIssue, updateIssue, and deleteIssue with Jest.",
-  "issue_status": "open",
-  "issue_priority": "high",
-  "assigned_to_user": 1,
-  "assigned_to_agent": 0,
-  "created_by_user": "user-04821",
-  "retry_count": 0,
-  "claim_timeout_minutes": 30,
-  "created_at": "2026-05-14T10:00:00Z",
-  "updated_at": "2026-05-14T10:00:00Z"
-}
-```
-
-| Field | Type | Required |
-|---|---|---|
-| title | string | yes |
-| issue_status | string | yes |
-| issue_priority | string | yes |
-| assigned_to_user | integer (0/1) | no (default 0) |
-| assigned_to_agent | integer (0/1) | no (default 0) |
-| created_by_user | string | recommended |
-| retry_count | integer | yes |
-| claim_timeout_minutes | integer | yes |
-| created_at | string | yes |
-| updated_at | string | yes |
-| issue_description | string | no |
-
-### Response — 201 Created
-
-```json
-{
-  "success": true,
-  "message": "Issue created successfully",
-  "issue": { "id": "f7c2e4b8-...", "display_no": 4, "...": "all fields" }
-}
-```
-
-### Response — 400 Bad Request
-
-```json
-{ "success": false, "error": "Missing required fields" }
-{ "success": false, "error": "Issue cannot be assigned to both a user and an agent" }
-```
-
----
-
-## 7. PUT /api/issues/:id
-
-Update one or more fields. Only send what you want to change.
-
-### Updatable Fields
-
-`title`, `issue_description`, `issue_status`, `issue_priority`, `assigned_to_user`, `assigned_to_agent`, `claim_expires_at`, `retry_count`, `agent_response`, `result_text`, `claim_timeout_minutes`, `closed_at`
-
-Immutable fields (`id`, `display_no`, `created_at`, `created_by_user`) are ignored if sent.
-
-### Request
-
-```json
-{ "title": "Updated title", "issue_priority": "critical" }
-```
-
-### Response — 200 OK
-
-```json
-{ "success": true, "message": "Issue updated successfully", "issue": { "...": "all fields, refreshed" } }
-```
-
-### Response — 400 / 404
-
-```json
-{ "success": false, "error": "No updatable fields provided" }
-{ "success": false, "error": "Issue not found" }
-```
-
----
-
-## 8. DELETE /api/issues/:id
-
-Permanently deletes an issue. The status history is cascaded automatically by trigger.
-
-### Response — 200 OK
-
-```json
-{ "success": true, "message": "Issue deleted successfully" }
-```
-
----
-
-## 9. PUT /api/issues/:id/claim
-
-Agent claims an open issue. Sets `issue_status` to `in_progress`, flips `assigned_to_agent` to `1`, sets a 15-minute claim expiration.
-
-Issue must have `issue_status = 'open'`.
-
-### Request
-
-```json
-{ "agent_id": "agent-claude" }
-```
-
-### Response — 200 OK
-
-```json
-{ "success": true, "message": "Issue claimed successfully", "issue": { "...": "all fields" } }
-```
-
-### Response — 400 / 404
-
-```json
-{ "success": false, "error": "Missing agent_id" }
-{ "success": false, "error": "Issue cannot be claimed (current status: in_progress)" }
-{ "success": false, "error": "Issue not found" }
-```
-
----
-
-## 10. PUT /api/issues/:id/result
-
-Agent posts the outcome of its work: work summary and new status. Transitions from `in_progress` to either `review` or `blocked`.
-
-### Request
-
-```json
-{
-  "new_status": "review",
-  "result_text": "Refactored login.js into login and session modules. Added 5 unit tests.",
-}
-```
-
-| Field | Type | Required |
-|---|---|---|
-| new_status | string | yes (must be `review` or `blocked`) |
-| result_text | string | no |
-
-### Response — 200 OK
-
-```json
-{ "success": true, "message": "Result posted successfully" }
-```
-
-### Response — 400 / 404
-
-```json
-{ "success": false, "error": "Invalid result status" }
-{ "success": false, "error": "Issue must be in progress before posting results." }
-{ "success": false, "error": "Issue not found" }
-```
-
----
-
-## 11. PUT /api/issues/:id/block
-
-Transitions an issue to `blocked`. Used when work cannot proceed. Cannot block an already-blocked or already-closed issue.
-
-### Response — 200 OK
-
-```json
-{ "success": true, "message": "Issue updated successfully", "issue": { "...": "all fields" } }
-```
-
-### Response — 400 Bad Request
-
-```json
-{ "success": false, "error": "Issue already blocked" }
-```
-
----
-
-## 12. PUT /api/issues/:id/close
-
-Closes a reviewed issue. Sets `issue_status` to `closed` and records `closed_at`.
-
-### Response — 200 OK
-
-```json
-{ "success": true, "message": "Issue closed successfully" }
-```
-
----
-
-## Status Flow
+## High-Level Architecture
 
 ```
-open ──(claim)──▸ in_progress ──(result: review)──▸ review ──(close)──▸ closed
-                       │
-                       └──(result: blocked OR block)──▸ blocked ──(manual edit)──▸ open
+       HUMANS                                       AI AGENTS
+   ┌──────────────┐                          ┌──────────────────┐
+   │    Web UI    │                          │   AIT Runner     │
+   │  (browser)   │                          │(CLI: npm run ait)│
+   └──────┬───────┘                          └────────┬─────────┘
+          │                                           │ print task to
+          │                                           │
+          │  HTTPS / JSON          HTTPS / JSON       v
+          │                                  ┌──────────────────┐
+          │                                  │ Claude Code      │
+          │                                  │ (running locally)│
+          │                                  └────────┬─────────┘
+          │                                           │ work + curl
+          └─────────────────────┬─────────────────────┘
+                                v
+                ┌───────────────────────────────────┐
+                │             AIT API               │
+                │        Cloudflare Worker          │
+                │     REST · JSON · endpoints       │
+                └────────────────┬──────────────────┘
+                                 v
+                ┌───────────────────────────────────┐
+                │       Cloudflare D1 (SQLite)      │
+                │  issues · users · agents · history│
+                └───────────────────────────────────┘
 ```
 
-- `claim` only works on `open` issues
-- `result` only works on `in_progress` issues, transitioning to `review` or `blocked`
-- `block` is a dedicated endpoint for the failure path
-- `close` finalizes a reviewed issue
-- Blocked issues are manually moved back to `open` via PUT
-- **Expired claims self-heal:** the server resets stale `in_progress` claims back to `open` on every `/api/issues/ready` call
+AIT has three core parts: a **web UI** for humans, a **REST API** that is the
+single gateway to all data, and a **database**. A separate **agent runner**
+connects the API to an active Claude Code session. AIT tracks and records the
+work but never executes code or accesses repositories directly.
 
----
+## Components
 
-## Response Format Convention
+### Web UI
 
-All responses follow this pattern except `GET /api/issues` (returns a plain array) and `GET /api/issues/ready` (returns `{ success, issue }`):
+Vanilla HTML, CSS, and JavaScript. Provides the login screen, the dashboard
+(sprint health, activity feed), the issue list, and a kanban
+board. Communicates with the API over HTTPS.
 
-**Success:**
-```json
-{ "success": true, "message": "...", "...": "..." }
+The UI stores the logged-in user's profile in `localStorage` under the
+`ait_profile` key (`id`, `name`, `email`), so the user only logs in once per
+device.
+
+### AIT API
+
+A Cloudflare Worker exposing a REST API. It is the only path to issue data:
+every read and write that from the UI and from agents goes through it, and it
+validates each request before the database is touched.
+
+The API enforces:
+
+- per-user scoping (every issue belongs to one user via `created_by_user`)
+- mutex on assignment (issue assigned to a user OR an agent, never both)
+- status transitions (claim only on `open`, result only on `in_progress`, etc.)
+- self-healing claims (expired claims reset to `open` on `/api/issues/ready`)
+
+### Database
+
+Cloudflare D1 (SQLite). Stores issues, users, agents, and a full status-change
+history. Triggers maintain the history table automatically — every status
+change is logged, every issue deletion cascades.
+
+The schema uses **per-user display numbers** so each user sees their own
+`issue-001`, `issue-002` sequence that stays stable even when issues are
+deleted.
+
+### AIT Runner
+
+A command-line program (`npm run ait`) designed to be called from *within* an
+active Claude Code session. The runner:
+
+1. Reads the user's id from `~/.ait/.env` (set after login)
+2. Calls `GET /api/issues/ready` with the user's `X-User-ID` header
+3. Claims the issue via `PUT /api/issues/:id/claim`
+4. Prints the task description and a pre-filled curl command to stdout
+5. Exits — Claude Code reads the task, does the work, then runs the printed
+   curl to report the result back
+
+This design lets the user pay for Claude through their existing Claude Code
+subscription rather than supplying an API key. AIT itself never calls Claude.
+
+## API Endpoints
+
+Full contract in `Docs/archtiecture-docs/api-contract.md`.
+
+| Method | Endpoint | Description |
+|--------|----------------------------------|----------------------------------------|
+| POST   | `/api/login`                     | Login or auto-register a user          |
+| PUT    | `/api/users/:id`                 | Change a user's display name           |
+| GET    | `/api/issues?user_id=:id`        | List issues for one user               |
+| GET    | `/api/issues/ready`              | Get next ready issue (X-User-ID)       |
+| GET    | `/api/issues/:id`                | Get one issue                          |
+| GET    | `/api/issues/:id/history`        | Status change history for one issue    |
+| POST   | `/api/issues`                    | Create an issue (server assigns id)    |
+| PUT    | `/api/issues/:id`                | Update an issue                        |
+| DELETE | `/api/issues/:id`                | Delete an issue                        |
+| PUT    | `/api/issues/:id/claim`          | Claim an issue (lock to an agent)      |
+| PUT    | `/api/issues/:id/result_text`         | Submit work result                     |
+| PUT    | `/api/issues/:id/block`          | Block an issue (failure path)          |
+| PUT    | `/api/issues/:id/close`          | Approve and close an issue             |
+
+## Data Model
+
+### issues
+
+| Column | Type | Description |
+|----------------------|----------------|----------------------------------------|
+| id                   | TEXT           | Server-assigned UUID                   |
+| display_no           | INTEGER        | Per-user sequential number (1, 2, 3…)  |
+| title                | TEXT           | Issue title                            |
+| issue_description    | TEXT           | User's original description            |
+| issue_status         | TEXT           | open, in_progress, review, blocked, closed |
+| issue_priority       | TEXT           | low, medium, high, critical         |
+| assigned_to_user     | INTEGER (0/1)  | Boolean — assigned to the user         |
+| assigned_to_agent    | INTEGER (0/1)  | Boolean — assigned to an agent |
+| created_by_user      | TEXT           | users.id                          |
+| claim_expires_at     | INTEGER        | Unix timestamp; null when not claimed  |
+| retry_count          | INTEGER        | Failed claim attempts                  |
+| claim_timeout_minutes| INTEGER        | Claim duration                         |
+| agent_response       | TEXT           | Claude's raw response / block reason   |
+| result_text          | TEXT           | Agent's work summary                   |
+| created_at           | TEXT           | ISO 8601                               |
+| updated_at           | TEXT           | ISO 8601                               |
+| closed_at            | TEXT           | ISO 8601, null until closed            |
+
+**Solo-dev assignment model.** `assigned_to_user` and `assigned_to_agent` are
+booleans, not foreign keys. The issue records *whether* it's assigned to "a
+user" or "an agent" — the specific identity is implicit from `created_by_user`.
+This simplification keeps the schema small while supporting the
+human-vs-agent kanban view.
+
+### users
+`id` · `username` · `email`
+
+The id format is `user-XXXXX` (5-digit zero-padded random). Generated by the
+server on first login.
+
+### agents
+`id` · `agent_name` · `agent_status` (`idle` · `running` · `offline`)
+
+### issue_status_history
+
+Audit log populated automatically by triggers on every status change.
+
+`id` · `issue_id` · `issue_status` · `changed_at` · `changed_by_user` (0/1) ·
+`changed_by_agent` (0/1)
+
+## Issue Lifecycle
+
+```
+  ┌──────┐  claim   ┌─────────────┐  submit  ┌────────┐ approve  ┌────────┐
+  │ open │ ───────► │ in progress │ ───────► │ review │ ───────► │ closed │
+  └──────┘          └──────┬──────┘          └────────┘          └────────┘
+     ▲                     │ blocked
+     │                     ▼
+     │                ┌─────────┐
+     └────────────────┤ blocked │
+         unblocked    └─────────┘
 ```
 
-**Error:**
-```json
-{ "success": false, "error": "Error description" }
+- **open** — created, not yet started
+- **in_progress** — claimed by an agent or being worked on by the user
+- **review** — work submitted, awaiting human approval
+- **blocked** — cannot proceed; description unclear, prerequisite missing, or
+  agent failure
+- **closed** — approved and complete
+
+Expired claims self-heal: when the runner calls `/api/issues/ready`, the API
+resets any `in_progress` issues whose `claim_expires_at` has passed back to
+`open`, so a runner that crashed mid-task doesn't leave issues stuck.
+
+## Agent Runner Workflow
+
 ```
+1. Read user id from ~/.ait/.env             ->  config
+2. Fetch next ready issue                    ->  GET /api/issues/ready (X-User-ID)
+3. Claim the issue                           ->  PUT /api/issues/:id/claim
+4. Print task and curl command to stdout     ->  (Claude Code reads it)
+5. Claude Code does the work locally
+6. Claude Code runs the printed curl         ->  PUT /api/issues/:id/result_text
+                                                 body: { new_status, result_text }
+7. Human reviews the result in the UI
+8. Human approves                            ->  PUT /api/issues/:id/close
+```
+
+AIT records every step in the `issue_status_history` table via triggers, so
+the dashboard can show a full audit trail of who changed what and when.
+
+## CI/CD Pipeline
+
+Three GitHub Actions workflows under `.github/workflows/` automate quality
+checks, deployment, and versioning:
+
+- **`ci.yml`** — runs on every PR and push to `main`/`develop`. Three jobs:
+  `commitlint` (PR only, enforces conventional commits), `lint`
+  (ESLint + JSDoc), `test` (Jest). All must pass to merge.
+- **`cd.yml`** — runs on push to `main`. Applies any new D1 migrations, then
+  deploys the Worker to Cloudflare. Schema-first ordering ensures the new code
+  never crashes on missing columns.
+- **`semver.yml`** — runs on push to `main`. Uses `release-please` to compute
+  the next version from commit messages (`feat: ...` -> minor, `fix: ...` ->
+  patch, `BREAKING CHANGE` -> major) and opens a Release PR with an updated
+  CHANGELOG.
+
+## Technology Stack
+
+| Layer        | Technology              |
+|--------------|-------------------------|
+| Frontend     | Vanilla HTML / CSS / JS |
+| API          | Cloudflare Workers      |
+| Database     | Cloudflare D1 (SQLite)  |
+| Agent runner | Node.js CLI             |
+| AI agent     | Claude Code (user's local install) |
+| CI/CD        | GitHub Actions          |
+| Hosting      | Cloudflare              |
