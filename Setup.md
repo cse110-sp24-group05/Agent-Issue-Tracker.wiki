@@ -1,0 +1,1 @@
+See the full setup guide in the [README](https://github.com/cse110-sp24-group05/Agent-Issue-Tracker#readme).
